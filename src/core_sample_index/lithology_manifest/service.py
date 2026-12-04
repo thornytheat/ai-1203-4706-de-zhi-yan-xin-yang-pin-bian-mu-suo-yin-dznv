@@ -37,6 +37,27 @@ class LithologyManifestService:
             updated_at=str(row["updated_at"]),
         )
 
+    def row_from_dict(self, data: dict) -> ManifestSampleRow:
+        """从世代快照 JSON 字典还原不可变清单记录（minerals 归一为元组）。"""
+        minerals = data.get("minerals", ())
+        if isinstance(minerals, str):
+            minerals = json.loads(minerals)
+        return ManifestSampleRow(
+            sample_id=str(data["sample_id"]),
+            borehole_id=str(data["borehole_id"]),
+            top_m=float(data["top_m"]),
+            bottom_m=float(data["bottom_m"]),
+            lithology=str(data["lithology"]),
+            minerals=tuple(str(item) for item in minerals),
+            bulk_density=float(data["bulk_density"]),
+            recovery_pct=float(data["recovery_pct"]),
+            description=str(data.get("description", "")),
+            batch_code=str(data.get("batch_code", "B-UNSPECIFIED")),
+            state=str(data.get("state", "active")),
+            row_version=int(data.get("row_version", 1)),
+            updated_at=str(data.get("updated_at", "")),
+        )
+
     def commit_samples(
         self,
         samples: Iterable[CleanedCoreSample],
@@ -213,3 +234,41 @@ class LithologyManifestService:
                 tuple([target_state, stamp, *ids]),
             )
             return int(cur.rowcount)
+
+    def restore_sample_records(self, records: Iterable[ManifestSampleRow]) -> int:
+        """按目标世代冻结快照还原岩性/孔深等全部编目字段（回退旧世代时按当时记录呈现）。
+
+        仅还原字段内容并递增 row_version，不直接改动 state（状态由勘误流程统一转换）。
+        """
+        rows = list(records)
+        if not rows:
+            return 0
+        stamp = now_utc_stamp()
+        restored = 0
+        with self.store.write_session() as conn:
+            for row in rows:
+                cur = conn.execute(
+                    """
+                    UPDATE core_samples
+                    SET borehole_id = ?, top_m = ?, bottom_m = ?, lithology = ?,
+                        minerals_json = ?, bulk_density = ?, recovery_pct = ?,
+                        description = ?, batch_code = ?,
+                        row_version = row_version + 1, updated_at = ?
+                    WHERE sample_id = ?
+                    """,
+                    (
+                        row.borehole_id,
+                        row.top_m,
+                        row.bottom_m,
+                        row.lithology,
+                        json.dumps(list(row.minerals), ensure_ascii=False),
+                        row.bulk_density,
+                        row.recovery_pct,
+                        row.description,
+                        row.batch_code,
+                        stamp,
+                        row.sample_id,
+                    ),
+                )
+                restored += int(cur.rowcount)
+        return restored

@@ -14,6 +14,11 @@ from core_sample_index.depth_interval_search import (
     DepthIntervalSearcher,
     partition_depth_coverage,
 )
+from core_sample_index.errata_entry import ErrataEntryService
+from core_sample_index.errata_entry.contracts import (
+    ErrataAdjudication,
+    ErrataEntrySubmission,
+)
 from core_sample_index.errata_revert_ctl import ErrataRevertCommand, ErrataRevertController
 from core_sample_index.incremental_postings import (
     IncrementalPostingsBuilder,
@@ -103,6 +108,18 @@ class CoreCatalogOrchestrator:
         self.searcher = DepthIntervalSearcher()
         self.reranker = MineralRerankEvaluator(self.rerank_profile)
         self.lineage = ArchiveLineageService(self.store, archive_dir)
+        self.errata_entry = ErrataEntryService(
+            self.store,
+            self.manifest,
+            self.postings,
+            self.revert_ctl,
+            cleaner=self.cleaner,
+            lineage=self.lineage,
+        )
+        # 命名别名：勘误入口/复录控制/补测复检在编排层共享同一实现
+        self.errata_entry_ctl = self.errata_entry
+        self.errata_rerecord = self.errata_entry
+        self.supplementary_retest = self.errata_entry
 
     def update_rerank_profile(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
         """热更新重排/切词配置参数并刷新重排器实例，下一次检索自动触发缓存失效重建。"""
@@ -114,6 +131,39 @@ class CoreCatalogOrchestrator:
             "profile": dict(self.rerank_profile),
             "config_digest": digest_rerank_profile(self.rerank_profile),
         }
+
+    def _annotate_lineage_tags(self, payload: dict[str, Any]) -> None:
+        """为检索命中附加谱系标签，使当前检索能分清旧样、新证据与复录记录。"""
+        try:
+            tag_map = self.errata_entry.lineage_tag_map()
+        except Exception:
+            tag_map = {}
+
+        def apply(item: dict[str, Any]) -> None:
+            sample_id = str(item.get("sample_id", ""))
+            tag = tag_map.get(sample_id) or {"record_role": "catalog"}
+            item["lineage"] = tag
+            item["record_role"] = tag.get("record_role", "catalog")
+            if tag.get("original_sample_id"):
+                item["original_sample_id"] = tag["original_sample_id"]
+
+        reranked = payload.get("reranked")
+        if isinstance(reranked, dict):
+            for item in reranked.get("items", ()) or ():
+                if isinstance(item, dict):
+                    apply(item)
+        search = payload.get("search")
+        if isinstance(search, dict):
+            for candidate in search.get("candidates", ()) or ():
+                if isinstance(candidate, dict):
+                    apply(candidate)
+        batch = payload.get("reranked_batch")
+        if isinstance(batch, dict):
+            for result in batch.get("results", ()) or ():
+                if isinstance(result, dict):
+                    for item in result.get("items", ()) or ():
+                        if isinstance(item, dict):
+                            apply(item)
 
     def ingest_records(
         self,
@@ -198,13 +248,15 @@ class CoreCatalogOrchestrator:
                 query_summary=summary,
             )
 
-        return {
+        output = {
             "index_summary": materialized.as_summary(),
             "search": raw_result.as_dict(),
             "reranked": reranked.as_dict(),
             "lineage_event_id": event_entry.event_id if event_entry is not None else None,
             "snapshot_file": event_entry.snapshot_file if event_entry is not None else None,
         }
+        self._annotate_lineage_tags(output)
+        return output
 
     def search_batch(
         self,
@@ -228,25 +280,150 @@ class CoreCatalogOrchestrator:
             if relevance_map is not None
             else None
         )
-        return {
+        output = {
             "index_summary": materialized.as_summary(),
             "reranked_batch": reranked_batch.as_dict(),
             "evaluation": evaluation,
             "lineage_event_id": event_entry.event_id,
             "snapshot_file": event_entry.snapshot_file,
         }
+        self._annotate_lineage_tags(output)
+        return output
 
     def revert_errata(self, command: ErrataRevertCommand) -> dict[str, Any]:
-        """执行勘误撤回、恢复安全世代样品并落盘回滚谱系快照。"""
+        """执行勘误撤回、恢复安全世代样品并落盘回滚谱系快照。
+
+        同一勘误单超时重试时返回首次回执与首次谱系指针，不新增撤回记录/世代/谱系事件。
+        """
+        replay = self.revert_ctl.lookup_idempotent(command)
+        if replay is not None:
+            receipt = replay["receipt"]
+            event_id = replay.get("lineage_event_id")
+            snapshot_file = ""
+            if event_id:
+                event = self.lineage.fetch_event(event_id)
+                if event is not None:
+                    snapshot_file = event.snapshot_file
+            if not event_id:
+                first_event = self.lineage.find_latest_revert_event_by_errata(command.errata_id.strip())
+                if first_event is not None:
+                    event_id = first_event.event_id
+                    snapshot_file = first_event.snapshot_file
+                    self.revert_ctl.attach_lineage_event(command.errata_id.strip(), event_id)
+            return {
+                "receipt": receipt.as_dict(),
+                "monotonic_epochs_ok": self.revert_ctl.audit_epoch_monotonicity(),
+                "lineage_event_id": event_id,
+                "snapshot_file": snapshot_file,
+                "idempotent_replay": True,
+            }
+
         receipt = self.revert_ctl.execute_revert(command, profile=self.rerank_profile)
         cfg_digest = digest_rerank_profile(self.rerank_profile)
         event_entry = self.lineage.record_revert_event(receipt=receipt, config_digest=cfg_digest)
+        self.revert_ctl.attach_lineage_event(command.errata_id.strip(), event_entry.event_id)
         return {
             "receipt": receipt.as_dict(),
             "monotonic_epochs_ok": self.revert_ctl.audit_epoch_monotonicity(),
             "lineage_event_id": event_entry.event_id,
             "snapshot_file": event_entry.snapshot_file,
+            "idempotent_replay": False,
         }
+
+    # ------------------------------------------------------------------
+    # M8 勘误入口：联合提交 / 同号补测 / 原号追溯 / 复录裁定
+    # ------------------------------------------------------------------
+
+    def submit_errata_entry(
+        self,
+        submission: ErrataEntrySubmission | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """勘误入口联合提交：增量入库与勘误撤回一次调用同时生效，重试返回首次结果。"""
+        profile = dict(self.rerank_profile)
+        if profile_override:
+            profile.update(profile_override)
+        if isinstance(submission, ErrataEntrySubmission):
+            return self.errata_entry.submit(submission, profile)
+        return self.errata_entry.submit_dict(submission, profile)
+
+    def receive_supplement_materials(
+        self,
+        materials: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """同号补测件到库登记：证据入台账并作为新证据记录发布检索世代。"""
+        profile = dict(self.rerank_profile)
+        if profile_override:
+            profile.update(profile_override)
+        if isinstance(materials, Mapping):
+            records = [materials]
+        else:
+            records = list(materials)
+        return self.errata_entry.receive_materials(records, profile)
+
+    def adjudicate_errata(
+        self,
+        decision: ErrataAdjudication | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """依据补测材料裁定是否复录，并返回原号关联的目标记录。"""
+        profile = dict(self.rerank_profile)
+        if profile_override:
+            profile.update(profile_override)
+        if isinstance(decision, ErrataAdjudication):
+            return self.errata_entry.adjudicate(decision, profile)
+        return self.errata_entry.adjudicate_dict(decision, profile)
+
+    def trace_original_number(self, original_sample_id: str) -> dict[str, Any]:
+        """沿原号追溯旧样、各世代当时记录、撤回、补测来件、裁定与绑定链条。"""
+        return self.errata_entry.trace_original_number(original_sample_id)
+
+    def list_errata_cases(self, errata_id: str | None = None) -> dict[str, Any]:
+        if errata_id:
+            case = self.errata_entry.get_case(errata_id)
+            return {"case": case, "cases": [case] if case else []}
+        return {"cases": self.errata_entry.list_cases()}
+
+    def list_supplemental_materials(
+        self,
+        original_sample_id: str | None = None,
+        errata_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "materials": self.errata_entry.list_materials(
+                original_sample_id=original_sample_id,
+                errata_id=errata_id,
+            )
+        }
+
+    # M8 常用方法别名（不同入口命名习惯的兼容门面）
+    def submit_errata(
+        self,
+        submission: ErrataEntrySubmission | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.submit_errata_entry(submission, profile_override=profile_override)
+
+    def register_supplemental_materials(
+        self,
+        materials: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.receive_supplement_materials(materials, profile_override=profile_override)
+
+    def adjudicate_rerecord(
+        self,
+        decision: ErrataAdjudication | Mapping[str, Any],
+        profile_override: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.adjudicate_errata(decision, profile_override=profile_override)
+
+    def trace_by_original_sample_id(self, original_sample_id: str) -> dict[str, Any]:
+        return self.trace_original_number(original_sample_id)
+
+    def errata_trace(self, original_sample_id: str) -> dict[str, Any]:
+        return self.trace_original_number(original_sample_id)
 
     def inspect_depth_coverage(
         self,

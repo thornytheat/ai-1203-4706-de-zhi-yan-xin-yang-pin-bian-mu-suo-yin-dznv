@@ -62,6 +62,44 @@ def build_parser() -> argparse.ArgumentParser:
     revert_cmd = sub.add_parser("revert", help="按勘误通知单执行撤回与世代原子回滚")
     revert_cmd.add_argument("--notice", required=True, help="勘误撤回通知 JSON 路径")
 
+    errata_submit_cmd = sub.add_parser(
+        "errata-submit",
+        aliases=["errata_submit", "submit-errata"],
+        help="勘误入口联合提交：增量台账（可选 TSV）与勘误撤回同时生效，同单号重试返回首次结果",
+    )
+    errata_submit_cmd.add_argument("--notice", required=True, help="勘误入口提交单 JSON 路径（可含 incremental_tsv/records）")
+
+    supplement_cmd = sub.add_parser(
+        "supplement",
+        aliases=["supplements", "receive-supplement"],
+        help="登记同号补测件（JSON 列表/对象或 TSV），沿原号可追溯并作为新证据检索",
+    )
+    supplement_cmd.add_argument("--input", required=True, help="补测件 JSON 或 TSV 路径")
+
+    adjudicate_cmd = sub.add_parser(
+        "adjudicate",
+        aliases=["errata-adjudicate", "rerecord"],
+        help="依据补测材料裁定是否复录，并绑定原号到复录记录",
+    )
+    adjudicate_cmd.add_argument("--request", required=True, help="裁定请求 JSON 路径")
+
+    trace_cmd = sub.add_parser(
+        "trace",
+        aliases=["trace-number", "trace-original"],
+        help="沿原号追溯旧样、补测来件、撤回、裁定与原号绑定链条",
+    )
+    trace_cmd.add_argument("--original-sample-id", required=True, help="原始样品编号（原号），如 CORE-ZK204-006")
+
+    cases_cmd = sub.add_parser("errata-cases", aliases=["cases"], help="列出勘误入口案件、裁定与绑定")
+    cases_cmd.add_argument("--errata-id", default="", help="只看指定勘误单")
+
+    errata_flow_cmd = sub.add_parser(
+        "errata-flow",
+        aliases=["errata_demo"],
+        help="一键演示勘误入口联合提交、幂等重试、补测到库、原号追溯与复录裁定全流程",
+    )
+    errata_flow_cmd.add_argument("--data-dir", default="sample_data", help="样例数据目录路径")
+
     lineage_cmd = sub.add_parser("lineage", help="查看谱系日志并核验原子快照完整性")
     lineage_cmd.add_argument("--limit", type=int, default=20, help="最多显示谱系条数")
     lineage_cmd.add_argument("--kind", default="", help="按事件类型过滤（PUBLISH/SEARCH/REVERT）")
@@ -131,6 +169,120 @@ def _run_demo(orchestrator: CoreCatalogOrchestrator, data_dir: Path) -> dict[str
     }
 
 
+def _load_errata_submission(orchestrator: CoreCatalogOrchestrator, notice_path: Path) -> dict[str, Any]:
+    """读取勘误入口提交单；若引用 incremental_tsv 则把台账行并入 records。"""
+    doc = json.loads(notice_path.read_text(encoding="utf-8"))
+    tsv_ref = doc.get("incremental_tsv")
+    if tsv_ref:
+        tsv_path = Path(str(tsv_ref))
+        if not tsv_path.is_file():
+            candidate = notice_path.resolve().parent / Path(str(tsv_ref)).name
+            if candidate.is_file():
+                tsv_path = candidate
+        tsv_rows = orchestrator.cleaner.read_tsv_records(tsv_path)
+        existing = doc.get("records") if isinstance(doc.get("records"), list) else []
+        doc["records"] = [*tsv_rows, *existing]
+    return doc
+
+
+def _run_errata_flow_demo(orchestrator: CoreCatalogOrchestrator, data_dir: Path) -> dict[str, Any]:
+    """M8 全链路演示：基线/增量 → 勘误入口联合提交 → 同单重试 → 补测到库 → 原号追溯 → 裁定复录 → 检索核对。"""
+    baseline = orchestrator.ingest_tsv(data_dir / "zk204_core_baseline.tsv", summary_note="flow_baseline")
+    delta = orchestrator.ingest_tsv(data_dir / "zk204_delta_batch.tsv", summary_note="flow_delta")
+
+    submission_doc = _load_errata_submission(
+        orchestrator, data_dir / "errata_entry_submission.json"
+    )
+    first_submit = orchestrator.submit_errata_entry(submission_doc)
+    retry_submit = orchestrator.submit_errata_entry(dict(submission_doc))
+
+    supplements_doc = json.loads((data_dir / "supplemental_materials.json").read_text(encoding="utf-8"))
+    materials = supplements_doc if isinstance(supplements_doc, list) else supplements_doc.get("materials", [])
+    supplement_result = orchestrator.receive_supplement_materials(materials)
+
+    trace_before = orchestrator.trace_original_number("CORE-ZK204-006")
+
+    adjudication_doc = json.loads(
+        (data_dir / "errata_adjudication_rerecord.json").read_text(encoding="utf-8")
+    )
+    adjudication = orchestrator.adjudicate_errata(adjudication_doc)
+    adjudication_retry = orchestrator.adjudicate_errata(dict(adjudication_doc))
+
+    final_search = orchestrator.search_single(
+        DepthIntervalQuery(
+            query_id="FLOW-Q1",
+            query_text="黄铜矿 斑铜矿 石英脉",
+            borehole_id="ZK-204",
+            top_m=460.0,
+            bottom_m=600.0,
+            top_k=8,
+        )
+    )
+    search_hits = [
+        {
+            "sample_id": item["sample_id"],
+            "lithology": item["lithology"],
+            "top_m": item["top_m"],
+            "bottom_m": item["bottom_m"],
+            "record_role": item.get("record_role", "catalog"),
+            "original_sample_id": item.get("original_sample_id"),
+        }
+        for item in final_search["reranked"]["items"]
+    ]
+
+    revert_rows = orchestrator.store.query_rows("SELECT COUNT(*) AS cnt FROM errata_reverts")
+    case_rows = orchestrator.store.query_rows("SELECT COUNT(*) AS cnt FROM errata_cases")
+    decision_rows = orchestrator.store.query_rows("SELECT COUNT(*) AS cnt FROM errata_decisions")
+    epoch_rows = orchestrator.store.query_rows("SELECT COUNT(*) AS cnt FROM posting_epochs")
+
+    return {
+        "baseline_epoch_id": baseline["epoch"]["epoch_id"],
+        "delta_epoch_id": delta["epoch"]["epoch_id"],
+        "first_submit": {
+            "idempotent_replay": first_submit["idempotent_replay"],
+            "errata_id": first_submit["receipt"]["log"]["errata_id"],
+            "revert_seq": first_submit["receipt"]["log"]["revert_seq"],
+            "after_epoch": first_submit["receipt"]["log"]["after_epoch"],
+            "cleaned_incremental": first_submit["cleaning"]["cleaned_count"],
+            "inserted_ids": first_submit["commit"]["inserted_ids"],
+        },
+        "retry_submit": {
+            "idempotent_replay": retry_submit["idempotent_replay"],
+            "revert_seq": retry_submit["receipt"]["log"]["revert_seq"],
+            "after_epoch": retry_submit["receipt"]["log"]["after_epoch"],
+        },
+        "counts_after_retry": {
+            "errata_reverts": int(revert_rows[0]["cnt"]),
+            "errata_cases": int(case_rows[0]["cnt"]),
+            "errata_decisions": int(decision_rows[0]["cnt"]),
+            "posting_epochs": int(epoch_rows[0]["cnt"]),
+        },
+        "supplement_arrival": {
+            "received": [item["material_id"] for item in supplement_result["received"]],
+            "catalog_sample_ids": [item["catalog_sample_id"] for item in supplement_result["received"]],
+            "epoch_id": supplement_result["epoch"]["epoch_id"] if supplement_result["epoch"] else None,
+        },
+        "trace_original": {
+            "original_state": trace_before["original_record"]["state"] if trace_before["original_record"] else None,
+            "materials": [item["material_id"] for item in trace_before["supplemental_materials"]],
+            "chain_stages": [item["stage"] for item in trace_before["chain"]],
+        },
+        "adjudication": {
+            "decision": adjudication["decision"],
+            "rerecorded_sample_id": adjudication["rerecorded_sample_id"],
+            "binding": adjudication["binding"],
+            "idempotent_replay": adjudication["idempotent_replay"],
+        },
+        "adjudication_retry": {
+            "idempotent_replay": adjudication_retry["idempotent_replay"],
+            "rerecorded_sample_id": adjudication_retry["rerecorded_sample_id"],
+        },
+        "final_depth_search_hits": search_hits,
+        "final_live_epoch": final_search["index_summary"]["epoch_id"],
+        "lineage_ledger": orchestrator.lineage.build_lineage_ledger().as_dict(),
+    }
+
+
 def run_entrypoint(argv: Sequence[str] | None = None) -> int:
     """命令行统一入口，返回进程退出码。"""
     parser = build_parser()
@@ -179,6 +331,49 @@ def run_entrypoint(argv: Sequence[str] | None = None) -> int:
             target_epoch=int(doc["target_epoch"]),
         )
         output = orchestrator.revert_errata(cmd)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"errata-submit", "errata_submit", "submit-errata"}:
+        doc = _load_errata_submission(orchestrator, Path(args.notice))
+        output = orchestrator.submit_errata_entry(doc)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"supplement", "supplements", "receive-supplement"}:
+        input_path = Path(args.input)
+        if input_path.suffix.lower() == ".tsv":
+            records = orchestrator.cleaner.read_tsv_records(input_path)
+        else:
+            doc = json.loads(input_path.read_text(encoding="utf-8"))
+            if isinstance(doc, list):
+                records = doc
+            elif isinstance(doc, dict):
+                records = doc.get("materials") or doc.get("records") or [doc]
+            else:
+                records = []
+        output = orchestrator.receive_supplement_materials(records)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"adjudicate", "errata-adjudicate", "rerecord"}:
+        doc = json.loads(Path(args.request).read_text(encoding="utf-8"))
+        output = orchestrator.adjudicate_errata(doc)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"trace", "trace-number", "trace-original"}:
+        output = orchestrator.trace_original_number(args.original_sample_id)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"errata-cases", "cases"}:
+        output = orchestrator.list_errata_cases(errata_id=args.errata_id or None)
+        _emit_json(output)
+        return 0
+
+    if args.command in {"errata-flow", "errata_demo"}:
+        output = _run_errata_flow_demo(orchestrator, Path(args.data_dir))
         _emit_json(output)
         return 0
 

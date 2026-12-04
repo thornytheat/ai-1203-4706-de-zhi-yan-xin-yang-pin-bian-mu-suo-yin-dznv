@@ -15,6 +15,7 @@
 | M5 | 孔深区间检索 (`depth_interval_search`) | 半开孔深区间 `[top_m, bottom_m)` 交集与覆盖守恒、掩码隔离批不变 BM25 召回、空命中与空世代安全返回 | `src/core_sample_index/depth_interval_search/__init__.py`, `src/core_sample_index/depth_interval_search/contracts.py`, `src/core_sample_index/depth_interval_search/service.py` | `tests/test_depth_interval_search.py` |
 | M6 | 矿物重排与评估 (`mineral_rerank_eval`) | 极值平移 LogSumExp/Softmax 数值稳定重排、掩码隔离批不变归一化、空正样本与无命中多指标安全评估 | `src/core_sample_index/mineral_rerank_eval/__init__.py`, `src/core_sample_index/mineral_rerank_eval/contracts.py`, `src/core_sample_index/mineral_rerank_eval/service.py` | `tests/test_mineral_rerank_eval.py` |
 | M7 | 谱系审计快照 (`archive_lineage_log`) | 绑定生效世代与配置摘要的谱系账本落库、`fsync + os.replace` 原子 JSON 快照写入与 SHA-256 篡改校验 | `src/core_sample_index/archive_lineage_log/__init__.py`, `src/core_sample_index/archive_lineage_log/contracts.py`, `src/core_sample_index/archive_lineage_log/service.py` | `tests/test_archive_lineage_log.py` |
+| M8 | 勘误入口与同号补测复录 (`errata_entry`) | 增量入库与勘误单联合提交、`errata_id` 超时重试幂等返回首次结果、世代冻结快照支撑 as-of 回查、同号补测件沿原号追溯、依据补测材料裁定复录并绑定原号→复录记录、检索标签区分旧样/新证据 | `src/core_sample_index/errata_entry/__init__.py`, `src/core_sample_index/errata_entry/contracts.py`, `src/core_sample_index/errata_entry/service.py`（兼容门面 `errata_entry_ctl/`、`errata_rerecord_ctl/`、`supplementary_retest/`） | `tests/test_errata_entry_rerecord.py` |
 
 ## 模块依赖 DAG
 
@@ -25,6 +26,7 @@
 - `M5 depth_interval_search` → `M1`, `M3`
 - `M6 mineral_rerank_eval` → `M5`
 - `M7 archive_lineage_log` → `M4`, `M6`
+- `M8 errata_entry` → `M1`, `M2`, `M3`, `M4`, `M7`（经编排层组合 M5 检索标签）
 
 ## 深度陷阱登记
 
@@ -38,3 +40,6 @@
 | TRAP-45 | 地质编录含全角字母、化学式下标、组合附加符与 Emoji 时，NFKC 规范化后词元切片回原文偏移错位 | 词元切分逐字符追踪原始字符串索引，保留 `surface_form == raw_text[offset_begin:offset_end]` 精确跨度映射 | `src/core_sample_index/borehole_record_clean/service.py:118` | `tests/test_borehole_record_clean.py::TestBoreholeRecordClean::test_trap45_mixed_cjk_emoji_combining_offset_alignment` |
 | TRAP-53 | 长短查询或变长候选动态 Padding 拼批时，补零位泄漏或跨查询统计导致 `batch=8` 与 `batch=1` 输出漂移 | 检索与重排批推理均显式构造 `valid_mask` 并严格锁定单条样本统计量，杜绝跨样本污染，单批误差 `<1e-6` | `src/core_sample_index/depth_interval_search/service.py:322` | `tests/test_depth_interval_search.py::TestDepthIntervalSearch::test_trap53_batch_invariance_single_vs_mixed_length_batch_eight`, `tests/test_mineral_rerank_eval.py::TestMineralRerankEval::test_trap53_rerank_batch_invariance_matches_single_queries` |
 | TRAP-54 | 修改切词开关、权重配置或发生勘误回滚后静默复用旧倒排缓存，或阶段构建依赖图引入环导致死循环 | 构建前执行三色 DFS 环检测 `check_pipeline_acyclic`，缓存键绑定 `epoch_id + config_digest`，配置变动与回滚均主动淘汰旧缓存 | `src/core_sample_index/incremental_postings/service.py:26` | `tests/test_incremental_postings.py::TestIncrementalPostings::test_trap54_config_digest_change_invalidates_stale_cache`, `tests/test_incremental_postings.py::TestIncrementalPostings::test_trap54_dag_cycle_detection_rejects_cyclic_graph` |
+| TRAP-56 | 勘误单提交后客户端超时重试，重复执行导致同一 `errata_id` 产生第二条撤回记录与第二个世代，世代链与计数失真 | `errata_revert_idempotency`/`errata_cases` 以 `errata_id` 为主键保存规范化请求摘要与首次回执；重试摘要一致即原样返回首次结果，冲突摘要显式报错；编排层重试不再追加 REVERT 谱系事件 | `src/core_sample_index/errata_revert_ctl/service.py:44` | `tests/test_errata_entry_rerecord.py::TestErrataEntryRerecord::test_same_errata_retry_returns_first_result_without_new_records`, `tests/test_errata_entry_rerecord.py::TestErrataEntryRerecord::test_orchestrator_revert_retry_is_idempotent_and_keeps_single_revert_lineage` |
+| TRAP-57 | 样品记录被后续乐观锁改写后，回查/回退旧世代时岩性与孔深读到当前值，审计与复录依据无法核对 | 每次世代发布在同一事务冻结 `sample_epoch_snapshots` 全字段；`acquire_index(epoch_id=...)` 优先物化快照；勘误回退按目标快照 `restore_sample_records` 还原字段 | `src/core_sample_index/incremental_postings/service.py:95` | `tests/test_errata_entry_rerecord.py::TestErrataEntryRerecord::test_historical_epochs_render_as_of_records_and_rollback_restores_values` |
+| TRAP-58 | 同号补测件与被撤旧样共用业务原号，检索若只看样品号会把新证据误当旧样或反之；复录后原号去向无绑定 | 补测件独立 `material_id` + `catalog_sample_id` 入检索并打 `supplementary_evidence` 标签；复录生成新记录号并写 `sample_number_bindings(current)`；检索结果附加 `record_role/original_sample_id/lineage`，追溯链沿原号聚合 | `src/core_sample_index/errata_entry/service.py:150` | `tests/test_errata_entry_rerecord.py::TestErrataEntryRerecord::test_full_arc_supplement_trace_adjudicate_rerecord_binding_and_search_tags` |

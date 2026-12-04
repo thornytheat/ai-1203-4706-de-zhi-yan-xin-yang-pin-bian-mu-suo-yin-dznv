@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import parse_qs, urlparse
 
 from core_sample_index.catalog_orchestrator import CoreCatalogOrchestrator
@@ -19,7 +19,13 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/lineage", "summary": "查询谱系日志列表与快照完整性汇总"},
     {"method": "POST", "path": "/api/ingest", "summary": "清洗岩芯批次记录、乐观锁落库并发布新世代"},
     {"method": "POST", "path": "/api/search", "summary": "执行半开孔深区间与岩性检索重排并记谱系"},
-    {"method": "POST", "path": "/api/revert", "summary": "执行勘误撤回与世代原子回滚并签发新世代"},
+    {"method": "POST", "path": "/api/revert", "summary": "执行勘误撤回与世代原子回滚并签发新世代（同单号重试幂等）"},
+    {"method": "POST", "path": "/api/errata/submit", "summary": "勘误入口联合提交：增量入库与勘误撤回同时生效，重试返回首次结果"},
+    {"method": "POST", "path": "/api/errata/supplements", "summary": "同号补测件到库登记，证据入台账并发布可检索证据记录"},
+    {"method": "POST", "path": "/api/errata/adjudicate", "summary": "依据补测材料裁定是否复录并绑定原号到复录记录"},
+    {"method": "GET", "path": "/api/errata/cases", "summary": "查询勘误单案件、裁定与原号绑定列表"},
+    {"method": "GET", "path": "/api/errata/trace", "summary": "沿原号追溯旧样、补测来件、撤回、裁定与绑定链条"},
+    {"method": "GET", "path": "/api/errata/supplements", "summary": "按原号或勘误单查询同号补测件"},
 ]
 
 
@@ -107,6 +113,31 @@ class CoreIndexRequestHandler(BaseHTTPRequestHandler):
                 ledger = orch.lineage.build_lineage_ledger().as_dict()
                 self._send_json(HTTPStatus.OK, {"ledger": ledger, "events": events})
                 return
+            if route == "/api/errata/cases":
+                errata_id = params.get("errata_id", [None])[0]
+                self._send_json(HTTPStatus.OK, orch.list_errata_cases(errata_id=errata_id))
+                return
+            if route == "/api/errata/trace":
+                original_id = params.get("original_sample_id", params.get("original_no", [""]))[0]
+                if not original_id:
+                    raise ValueError("ORIGINAL_SAMPLE_ID_REQUIRED")
+                self._send_json(HTTPStatus.OK, orch.trace_original_number(original_id))
+                return
+            if route in {"/api/errata/supplements", "/api/supplements"}:
+                original_id = params.get("original_sample_id", params.get("original_no", [None]))[0]
+                errata_id = params.get("errata_id", [None])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    orch.list_supplemental_materials(
+                        original_sample_id=original_id,
+                        errata_id=errata_id,
+                    ),
+                )
+                return
+            if route.startswith("/api/errata/numbers/"):
+                original_id = route[len("/api/errata/numbers/") :].strip("/")
+                self._send_json(HTTPStatus.OK, orch.trace_original_number(original_id))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"ROUTE_NOT_FOUND:{route}"})
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -165,6 +196,38 @@ class CoreIndexRequestHandler(BaseHTTPRequestHandler):
                     target_epoch=int(body.get("target_epoch", 1)),
                 )
                 result = orch.revert_errata(cmd)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if route in {"/api/errata/submit", "/api/errata/submission"}:
+                result = orch.submit_errata_entry(body)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if route in {
+                "/api/errata/supplements",
+                "/api/errata/supplement",
+                "/api/errata/retest",
+                "/api/supplements",
+                "/api/supplement",
+            }:
+                materials = body.get("materials", body.get("records", body if body else []))
+                if isinstance(materials, Mapping):
+                    materials = [materials]
+                if not isinstance(materials, list):
+                    raise ValueError("SUPPLEMENTAL_MATERIALS_MUST_BE_LIST")
+                result = orch.receive_supplement_materials(materials)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if route in {
+                "/api/errata/adjudicate",
+                "/api/errata/decision",
+                "/api/errata/rerecord",
+                "/api/rerecord",
+                "/api/adjudicate",
+            }:
+                result = orch.adjudicate_errata(body)
                 self._send_json(HTTPStatus.OK, result)
                 return
 

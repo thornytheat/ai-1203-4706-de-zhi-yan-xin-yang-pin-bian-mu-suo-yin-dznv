@@ -100,10 +100,17 @@ class IncrementalPostingsBuilder:
         tombstones: Iterable[str] = (),
         parent_epoch: int | None = None,
     ) -> MaterializedCoreIndex:
-        """基于当前活跃岩芯或显式样品集合构建增量倒排分段并签发新世代。"""
+        """基于当前活跃岩芯或显式样品集合构建增量倒排分段并签发新世代。
+
+        每个世代在发布事务内冻结所辖样品的完整记录到 sample_epoch_snapshots，
+        使后续回查/回退该世代时岩性与孔深始终按发布当时的记录呈现。
+        """
         check_pipeline_acyclic(self.BUILD_GRAPH)
         cfg_digest = digest_rerank_profile(profile)
+        # 累积撤回集：显式 Tombstone 与清单中当前 retracted 样品取并集，
+        # 保证即使是常规发版（未显式传 Tombstone）也不会重新放出已撤样品。
         tombstone_set = set(tombstones)
+        tombstone_set.update(row.sample_id for row in self.manifest.list_samples(state="retracted"))
 
         if explicit_sample_ids is not None:
             candidates = self.manifest.list_samples(sample_ids=explicit_sample_ids)
@@ -143,6 +150,20 @@ class IncrementalPostingsBuilder:
                 ),
             )
             epoch_id = int(cur.lastrowid)
+            for row in live_rows:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sample_epoch_snapshots
+                    (epoch_id, sample_id, record_json, frozen_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        epoch_id,
+                        row.sample_id,
+                        json.dumps(row.as_dict(), ensure_ascii=False),
+                        stamp,
+                    ),
+                )
 
         epoch = CoreEpochRecord(
             epoch_id=epoch_id,
@@ -187,10 +208,24 @@ class IncrementalPostingsBuilder:
         for key in obsolete:
             self._index_cache.pop(key, None)
 
-        rows = self.manifest.list_samples(sample_ids=epoch.sample_ids)
+        # 优先使用世代发布时冻结的记录快照：回查旧世代时岩性/孔深按当时记录呈现；
+        # 对没有快照的历史库（如外部直接写入的世代）回退到当前清单行。
+        snapshot_rows = self.get_epoch_snapshot_rows(epoch.epoch_id)
+        if snapshot_rows:
+            rows = snapshot_rows
+        else:
+            rows = self.manifest.list_samples(sample_ids=epoch.sample_ids)
         tombstone_set = set(epoch.tombstones)
-        usable = [r for r in rows if r.sample_id not in tombstone_set]
+        usable = [r for r in rows if r.sample_id not in tombstone_set and r.state != "retracted"]
         return self._materialize(epoch, usable, profile)
+
+    def get_epoch_snapshot_rows(self, epoch_id: int) -> list[ManifestSampleRow]:
+        """读取指定世代冻结的全部样品记录（按 sample_id 排序）；无快照时返回空列表。"""
+        records = self.store.query_rows(
+            "SELECT record_json FROM sample_epoch_snapshots WHERE epoch_id = ? ORDER BY sample_id ASC",
+            (int(epoch_id),),
+        )
+        return [self.manifest.row_from_dict(json.loads(str(item["record_json"]))) for item in records]
 
     def _materialize(
         self,

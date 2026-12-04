@@ -192,6 +192,35 @@ class ArchiveLineageService:
             payload=details,
         )
 
+    def record_custom_event(
+        self,
+        event_kind: str,
+        epoch_id: int,
+        revert_seq: int,
+        config_digest: str,
+        query_summary: str,
+        payload: dict[str, Any],
+        hit_count: int = 0,
+    ) -> LineageEventEntry:
+        """记录 M8 勘误入口事件（补测件到库、复录裁定等）并同步原子快照。"""
+        return self._persist_event(
+            event_kind=event_kind,
+            epoch_id=int(epoch_id),
+            revert_seq=int(revert_seq),
+            config_digest=str(config_digest),
+            query_summary=query_summary,
+            hit_count=int(hit_count),
+            payload=payload,
+        )
+
+    def find_latest_revert_event_by_errata(self, errata_id: str) -> LineageEventEntry | None:
+        """按勘误单号找回首次 REVERT 谱系事件（幂等重试时回传首次快照指针）。"""
+        for entry in self.list_events(event_kind="REVERT", limit=200):
+            log = (entry.payload or {}).get("log") if isinstance(entry.payload, dict) else None
+            if isinstance(log, dict) and str(log.get("errata_id", "")) == errata_id:
+                return entry
+        return None
+
     def _row_to_entry(self, row: dict[str, Any]) -> LineageEventEntry:
         stored = json.loads(str(row["payload_json"]))
         if isinstance(stored, dict) and "payload_sha256" in stored and "body" in stored:

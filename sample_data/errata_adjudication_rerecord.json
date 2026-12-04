@@ -1,0 +1,12 @@
+{
+  "errata_id": "ERR-2026-0418",
+  "original_sample_id": "CORE-ZK204-006",
+  "decision": "RERECORD",
+  "adjudicator": "geologist_chen",
+  "reason": "两份同号补测件（LAB-RET-2026-0502-017/018）复检一致且沿原号追到来件链条完整，裁定准予复录；原号 CORE-ZK204-006 关联到复录记录 CORE-ZK204-006-R1，旧撤回记录保留审计。",
+  "basis_material_ids": [
+    "SUP-ZK204-006-20260502-01",
+    "SUP-ZK204-006-20260502-02"
+  ],
+  "rerecord_sample_id": "CORE-ZK204-006-R1"
+}

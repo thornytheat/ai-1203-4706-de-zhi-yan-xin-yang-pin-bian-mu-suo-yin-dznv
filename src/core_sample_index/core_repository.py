@@ -69,6 +69,105 @@ CREATE TABLE IF NOT EXISTS lineage_events (
     payload_json TEXT NOT NULL,
     recorded_at TEXT NOT NULL
 );
+
+-- M8：每个世代发布时冻结的样品完整记录，保证回查/回退旧世代时岩性与孔深按当时记录呈现
+CREATE TABLE IF NOT EXISTS sample_epoch_snapshots (
+    epoch_id INTEGER NOT NULL,
+    sample_id TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    frozen_at TEXT NOT NULL,
+    PRIMARY KEY (epoch_id, sample_id)
+);
+
+-- M4/M8：勘误单超时重试幂等台账，同一 errata_id 仅保留首次执行结果
+CREATE TABLE IF NOT EXISTS errata_revert_idempotency (
+    errata_id TEXT PRIMARY KEY,
+    request_digest TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    lineage_event_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- M8：勘误入口案件台账（联合提交 + 裁定状态 + 首次完整结果）
+CREATE TABLE IF NOT EXISTS errata_cases (
+    errata_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
+    engineer TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    retracted_ids_json TEXT NOT NULL,
+    target_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    revert_seq INTEGER,
+    before_epoch INTEGER,
+    after_epoch INTEGER,
+    first_result_json TEXT NOT NULL,
+    decision TEXT,
+    decision_reason TEXT NOT NULL DEFAULT '',
+    adjudicator TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT '',
+    basis_material_ids_json TEXT NOT NULL DEFAULT '[]',
+    rerecorded_sample_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- M8：同号补测件（来件）登记，沿 original_sample_id 可回溯到原撤回样品
+CREATE TABLE IF NOT EXISTS supplemental_materials (
+    material_id TEXT PRIMARY KEY,
+    original_sample_id TEXT NOT NULL,
+    errata_id TEXT NOT NULL DEFAULT '',
+    catalog_sample_id TEXT NOT NULL,
+    borehole_id TEXT NOT NULL,
+    top_m REAL NOT NULL,
+    bottom_m REAL NOT NULL,
+    lithology TEXT NOT NULL,
+    minerals_json TEXT NOT NULL,
+    assay_summary TEXT NOT NULL DEFAULT '',
+    test_report_no TEXT NOT NULL DEFAULT '',
+    batch_code TEXT NOT NULL DEFAULT 'B-SUPP',
+    evidence_kind TEXT NOT NULL DEFAULT 'same_number_retest',
+    arrived_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_supplemental_original
+ON supplemental_materials(original_sample_id);
+
+CREATE INDEX IF NOT EXISTS idx_supplemental_errata
+ON supplemental_materials(errata_id);
+
+-- M8：原号 → 复录记录的关联绑定（同一原号仅允许一条 current 绑定）
+CREATE TABLE IF NOT EXISTS sample_number_bindings (
+    binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    original_sample_id TEXT NOT NULL,
+    record_sample_id TEXT NOT NULL,
+    errata_id TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'RERECORD',
+    is_current INTEGER NOT NULL DEFAULT 1,
+    basis_material_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE (original_sample_id, record_sample_id, errata_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_number_binding_original_current
+ON sample_number_bindings(original_sample_id, is_current);
+
+-- M8：勘误入口裁定台账，同一勘误单+原号的裁定重试返回首次结果
+CREATE TABLE IF NOT EXISTS errata_decisions (
+    decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    errata_id TEXT NOT NULL,
+    original_sample_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    adjudicator TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    basis_material_ids_json TEXT NOT NULL,
+    rerecorded_sample_id TEXT,
+    request_digest TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (errata_id, original_sample_id)
+);
 """
 
 
