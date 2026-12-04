@@ -1,0 +1,9 @@
+{
+  "errata_id": "ERR-2026-0418",
+  "engineer": "geologist_chen",
+  "reason": "ZK-204 深部 468.5-590.0m 岩芯箱号登记串行，撤回 B-2026-02 异常编目并回退至基线世代",
+  "retracted_sample_ids": [
+    "CORE-ZK204-006"
+  ],
+  "target_epoch": 1
+}

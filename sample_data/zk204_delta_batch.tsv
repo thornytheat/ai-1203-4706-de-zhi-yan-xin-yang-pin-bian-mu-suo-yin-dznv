@@ -1,0 +1,4 @@
+sample_id	borehole_id	top_m	bottom_m	lithology	minerals	bulk_density	recovery_pct	description	batch_code
+CORE-ZK204-005	ZK-204	340.0	468.5	矽卡岩化大理岩	磁铁矿,黄铜矿,石榴子石	3.45 g/cm³	97.9%	致密块状磁铁矿体与绿帘石-石榴子石矽卡岩渐变接触	B-2026-02
+CORE-ZK204-006	ZK-204	468.5	590.0	角砾状含铜石英脉	黄铜矿,斑铜矿,石英	3.08 g/cm³	95.1%	热液角砾结构，斑铜矿与黄铜矿共生胶结石英碎屑	B-2026-02
+CORE-ZK309-003	ZK-309	196.5	310.0	绿帘石化闪长玢岩	绿帘石,磁铁矿,磷灰石	2.86 g/cm³	93.6%	斑晶为斜长石与角闪石，基质见细粒磁铁矿浸染	B-2026-02

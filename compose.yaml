@@ -1,0 +1,21 @@
+services:
+  core-sample-index:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: core-sample-index-srv
+    ports:
+      - "18325:8000"
+    environment:
+      PYTHONPATH: /opt/core_index/src
+      CORE_INDEX_DB: /opt/core_index/var/core_catalog.sqlite3
+      CORE_INDEX_ARCHIVE_DIR: /opt/core_index/var/lineage_snapshots
+      CORE_STRATIGRAPHY_CFG: /opt/core_index/configs/stratigraphy_rules.json
+      CORE_RERANK_CFG: /opt/core_index/configs/rerank_profile.json
+      CORE_INDEX_PORT: "8000"
+    volumes:
+      - core_index_var:/opt/core_index/var
+    restart: unless-stopped
+
+volumes:
+  core_index_var:

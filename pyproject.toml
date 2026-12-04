@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "core-sample-index"
+version = "0.1.0"
+description = "Geological borehole core sample catalog index with incremental segments, depth-interval search, and errata rollback"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+core-sample-index = "core_sample_index.console_app:run_entrypoint"

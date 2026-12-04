@@ -1,0 +1,5 @@
+sample_id	borehole_id	top_m	bottom_m	lithology	minerals	bulk_density	recovery_pct	description	batch_code
+CORE-DIRTY-001	ZK-204	１,０２０.５ m	1,145.25米	矽卡岩型磁铁矿石	磁铁矿,黄铜矿	３.６２ g/cm³	96.5%	深孔Ａ段CuFeS₂黄铜矿富集带🪨（含全角与千分位）	B-DIRTY-01
+CORE-DIRTY-002	ZK-204	114525 cm	120000 cm	蚀变英安岩	石英,绢云母	2.64 g/cm³	92.0%	厘米单位自动换算为米，蚀变强烈	B-DIRTY-01
+CORE-DIRTY-BAD1	ZK-204	350.0 m	310.0 m	深度倒置脏行	石英	2.50	88%	顶深大于底深应被隔离	B-DIRTY-01
+CORE-DIRTY-BAD2	ZK-204	abc m	400.0 m	不可解析数字	黄铁矿	2.70	90%	非法数值格式应被隔离	B-DIRTY-01

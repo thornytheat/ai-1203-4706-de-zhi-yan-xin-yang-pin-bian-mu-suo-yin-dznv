@@ -1,0 +1,10 @@
+{
+  "profile_tag": "mineral-rerank-2026r1",
+  "temperature": 1.25,
+  "lithology_weight": 2.4,
+  "mineral_weight": 3.1,
+  "depth_overlap_bonus": 1.8,
+  "recovery_rate_weight": 0.9,
+  "top_n": 6,
+  "enable_bigram_terms": true
+}

@@ -1,0 +1,17 @@
+{
+  "ruleset_tag": "geo-strat-2026r1",
+  "max_borehole_depth_m": 6000.0,
+  "min_interval_thickness_m": 0.05,
+  "unit_to_meters": {
+    "m": 1.0,
+    "米": 1.0,
+    "cm": 0.01,
+    "厘米": 0.01,
+    "mm": 0.001
+  },
+  "density_bounds_g_cm3": [
+    1.0,
+    8.5
+  ],
+  "default_segment_size": 64
+}
